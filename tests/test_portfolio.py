@@ -610,3 +610,71 @@ def test_read_slice_excludes_articles_not_yet_harvested(tmp_path, monkeypatch) -
     monkeypatch.setattr(corpus, "ARTICLES", articles)
     got = {a["article_id"] for a in corpus.read_slice("2026-07-22", 14)}
     assert got == {"a", "c", "d"}, got
+
+
+def test_live_recommendation_is_never_last_cycles(tmp_path, monkeypatch) -> None:
+    """A Sunday curation is priced through Friday, and no failure path shows the previous cycle's weights."""
+    import json
+    fm = {"optimizer_lookback_days": 30, "concentration_cap": 0.5, "risk_aversion": 3.0, "risk_free_rate": 0.04}
+    # Last cycle's replay weights: the ones that must NOT come back for the 12-20 curation.
+    (tmp_path / "recommendations.csv").write_text(
+        "date,ticker,weight,expected_return,annual_volatility,sharpe_ratio,objective\n"
+        "2026-12-07,OLD,1.0,0.1,0.2,0.5,mean_variance\n")
+    (tmp_path / "2026-12-20-curation.json").write_text("{}")
+    run = str(tmp_path)
+    assert portfolio.load_live_recommendation(run, run)["weights"] == {}
+
+    # A failed price fetch is recorded, and still shows nothing rather than OLD.
+    monkeypatch.setattr(portfolio, "_yf_download", lambda *a, **k: pd.DataFrame())
+    portfolio.save_live_recommendation(run, "2026-12-20", ["AAA", "BBB", "CCC"], fm)
+    failed = portfolio.load_live_recommendation(run, run)
+    assert failed["weights"] == {} and failed["error"]
+    assert "Do not trade" in portfolio._live_rec_banner(failed, "2027-01-03")
+
+    dates = pd.bdate_range("2026-11-02", "2026-12-23")
+    steps = np.random.default_rng(1).normal(0.001, 0.01, (len(dates), 3))
+    prices = pd.DataFrame(100 * np.exp(steps.cumsum(axis=0)), index=dates,
+                          columns=pd.MultiIndex.from_product([["Close"], ["AAA", "BBB", "CCC"]]))
+
+    def fake(tickers, start, end, **kw):                     # yfinance's `end` is exclusive
+        return prices[(prices.index >= start) & (prices.index < end)]
+    monkeypatch.setattr(portfolio, "_yf_download", fake)
+    portfolio.save_live_recommendation(run, "2026-12-20", ["AAA", "BBB", "CCC"], fm)
+
+    # Monday's replay must not move the target once it is set.
+    with (tmp_path / "recommendations.csv").open("a") as f:
+        f.write("2026-12-21,LATE,1.0,0.1,0.2,0.5,mean_variance\n")
+    rec = portfolio.load_live_recommendation(run, run)
+    assert rec["priced_through"] == "2026-12-18"             # the Friday
+    assert set(rec["weights"]) == {"AAA", "BBB", "CCC"}
+    assert abs(sum(rec["weights"].values()) - 1) < 1e-6
+
+
+def test_replay_trades_the_displayed_weights_on_curation_dates(tmp_path, monkeypatch) -> None:
+    """Across the ISO new year, the replay fills each saved recommendation on its Monday, and only then."""
+    import json
+    dates = pd.bdate_range("2026-10-01", "2027-02-05")
+    steps = np.random.default_rng(3).normal(0.0005, 0.01, (len(dates), 3))
+    prices = pd.DataFrame(100 * np.exp(steps.cumsum(axis=0)), index=dates,
+                          columns=pd.MultiIndex.from_product([["Close"], ["AAA", "BBB", "CCC"]]))
+    monkeypatch.setattr(portfolio.yf, "download", lambda t, start, end, **k: prices.loc[start:end])
+    (tmp_path / "_starter.json").write_text(json.dumps({
+        "starter_watchlist": ["AAA", "BBB", "CCC"], "start_date": "2026-12-07", "end_date": "2027-02-05",
+        "rebalance_period": "biweekly", "initial_usd": 10000.0, "lookback_years": 30 / 365}))
+    shown = {"2027-01-03": {"AAA": 0.7, "BBB": 0.3, "CCC": 0.0}, "2027-01-17": {"AAA": 0.0, "BBB": 0.4, "CCC": 0.6}}
+    for d in ("2026-12-06", "2026-12-20", *shown):
+        (tmp_path / f"{d}-curation.json").write_text(json.dumps({"as_of_date": d, "adds": [], "removes": []}))
+    for d, w in shown.items():
+        (tmp_path / f"{d}-recommendation.json").write_text(json.dumps(
+            {"as_of_date": d, "priced_through": "x", "weights": w, "sharpe_ratio": 1.0,
+             "expected_annual_return": 0.1, "annual_volatility": 0.1}))
+    portfolio.curator_backtest(runs_dir=str(tmp_path), out_dir=str(tmp_path / "out"), max_weight=0.7, benchmarks=[])
+
+    recs = pd.read_csv(tmp_path / "out" / "recommendations.csv")
+    assert sorted(recs["date"].unique()) == ["2026-12-07", "2026-12-21", "2027-01-04", "2027-01-18"]   # no 01-11
+    snaps = pd.read_csv(tmp_path / "out" / "snapshots.csv")
+    for monday, w in (("2027-01-04", shown["2027-01-03"]), ("2027-01-18", shown["2027-01-17"])):
+        day = snaps[snaps["date"] == monday]
+        held = dict(zip(day["ticker"], day["value"] / day["total_value"]))
+        for t, target in w.items():
+            assert abs(held.get(t, 0.0) - target) < 1e-3

@@ -1741,6 +1741,15 @@ def curator_backtest(
         for a in payload.get("adds") or []:
             if isinstance(a, dict) and a.get("ticker"):
                 union.add(a["ticker"].upper())
+    # Weights already shown to the user, saved with each live curation (save_live_recommendation). From the
+    # first such file on, the replay trades THOSE weights, on the curation dates. Runs without these files
+    # (every backtest, and all paper history before 2027-01) keep the calendar-period rule unchanged.
+    curation_dates = sorted(curation_files)
+    live_recs = {pd.Timestamp(r["as_of_date"]): r for r in
+                 (json.loads(p.read_text()) for p in sorted(runs.glob("*-recommendation.json")))}
+    first_live = min(live_recs, default=None)
+    for r in live_recs.values():
+        union |= set(r["weights"])
     universe = sorted(union)
 
     fetch_start = start_date - pd.Timedelta(days=365 * lookback_years + 30)
@@ -1828,7 +1837,20 @@ def curator_backtest(
     pending: dict[str, Any] | None = None
 
     for date in daily_dates:
-        period = _cadence_period_id(date, cadence)
+        live = None         # the saved recommendation this rebalance trades, if there is one
+        signal = date       # the session whose close decides the weights
+        if first_live is not None and date >= first_live:
+            # One period per curation. (Calendar biweeks restart at each ISO new year, so from January
+            # they would drift out of step with the every-14-days curation grid.)
+            _cur_date = max(k for k in curation_dates if k <= date)
+            period = ("live", _cur_date)
+            live = live_recs.get(_cur_date)
+            if live and live["weights"]:
+                signal = _price_index[_price_index < _cur_date][-1]     # e.g. Friday, for a Sunday
+            else:
+                live = None
+        else:
+            period = _cadence_period_id(date, cadence)
         is_new_period = period != last_period
         is_first_day = date == daily_dates[0]
 
@@ -1872,8 +1894,8 @@ def curator_backtest(
             cur_watchlist = [t for t in cur_watchlist if t in full_prices.columns]
 
             # 3) Lookback slice and optimizer call for curator strategy.
-            lookback_start = date - pd.Timedelta(days=365 * lookback_years)
-            slice_cur = full_prices.loc[lookback_start:date, cur_watchlist].dropna(how="any", axis=1)
+            lookback_start = signal - pd.Timedelta(days=365 * lookback_years)
+            slice_cur = full_prices.loc[lookback_start:signal, cur_watchlist].dropna(how="any", axis=1)
             cur_watchlist = list(slice_cur.columns)
             if len(slice_cur) < min_obs or not cur_watchlist:
                 # Not enough history yet; carry forward without rebalancing.
@@ -1884,6 +1906,9 @@ def curator_backtest(
                 returns, cur_watchlist, objective, max_weight,
                 risk_aversion, risk_free_rate,
             )
+            if live:
+                opt = live          # trade exactly what was displayed, not a re-derived copy of it
+                cur_watchlist = [t for t in live["weights"] if not pd.isna(full_prices.loc[date, t])]
             cur_weights = opt["weights"]
             if is_first_day and initial_weights:
                 # Seed the curator's day-0 portfolio with a FIXED allocation (e.g. the CBT portfolio at the
@@ -1914,7 +1939,7 @@ def curator_backtest(
 
             # 4) Fixed-watchlist baseline: same optimizer, locked watchlist.
             #    Re-decides each rebalance, so it is lagged like the curator.
-            slice_fix = full_prices.loc[lookback_start:date, starter_watchlist].dropna(how="any", axis=1)
+            slice_fix = full_prices.loc[lookback_start:signal, starter_watchlist].dropna(how="any", axis=1)
             fix_watch = list(slice_fix.columns)
             fix_weights = None
             if len(slice_fix) >= min_obs and fix_watch:
@@ -1956,7 +1981,8 @@ def curator_backtest(
             # Schedule the curator + fixed-optimizer execution for the lagged
             # day. Holdings stay put until then.
             pending = {
-                "exec_date": _exec_date(date),
+                # Friday's signal plus the one-session lag fills on Monday, when the user trades.
+                "exec_date": _exec_date(signal),
                 "cur_w": cur_weights, "cur_watch": cur_watchlist,
                 "fix_w": fix_weights, "fix_watch": fix_watch,
             }
@@ -5181,18 +5207,32 @@ def build_curator_dashboard(
     # live dashboard's plot 4), each bar colored by its wave. Read from the run's recommendations.csv.
     _latest_rec_html = ""
     _reports_html = ""      # section 19; assembled inside the try below
+    # Live paper portfolios (handoff_date set) show the weights saved with the latest curation, NOT the
+    # replay's last rebalance, which lags a Sunday curation until Monday's close. The CBT backtest has no
+    # live recommendation and keeps reading the replay.
+    _rec_banner, _next_cur = "", None
+    if handoff_date:
+        _live = load_live_recommendation(runs_dir, backtest_dir)
+        _cad_days = {"weekly": 7, "biweekly": 14, "monthly": 30, "quarterly": 91}.get(str(_cadence), 14)
+        # next_curation is the grid's own next date (an off-grid manual curation does not shift it)
+        _next_cur = pd.Timestamp(json.loads((Path(runs_dir) / "_starter.json").read_text()).get("next_curation")
+                                 or pd.Timestamp(_live["as_of_date"]) + pd.Timedelta(days=_cad_days))
+        _rec_banner = _live_rec_banner(_live, str(_next_cur.date()))
     try:
-        _rec = pd.read_csv(Path(backtest_dir) / "recommendations.csv")
+        if handoff_date:
+            _rec = pd.DataFrame({"date": _live["as_of_date"], "ticker": list(_live["weights"]),
+                                 "weight": list(_live["weights"].values())})
+        else:
+            _rec = pd.read_csv(Path(backtest_dir) / "recommendations.csv")
         _lr = _rec[_rec["date"] == _rec["date"].max()]
+        _universe = set(_lr["ticker"].astype(str))      # everything the optimizer could have funded
         _lr = _lr[_lr["weight"] > 0.0005].sort_values("weight", ascending=False)
         if not _lr.empty:
             # Every ticker the curator has on the watchlist at this rebalance, funded or not. The unfunded
             # ones draw as zero-height bars, so the chart shows the whole eligible set and makes plain how
             # much of it the optimizer chose to skip. `_have_tk` is the watchlist set (anchors excluded).
-            _last_dt = pd.Timestamp(str(_lr["date"].iloc[0])[:10])
             _funded = list(_lr["ticker"].astype(str))
-            _unfunded = sorted({tk for tk, _s, _e, _wb in periods
-                                if tk in _have_tk and _s <= _last_dt <= _e and tk not in set(_funded)})
+            _unfunded = sorted((_universe & set(_have_tk)) - set(_funded))
             _tickers = _funded + _unfunded
             _weights = list(_lr["weight"]) + [0.0] * len(_unfunded)
             _rw = [_most_recent_bucket(str(t)) for t in _tickers]
@@ -5446,21 +5486,18 @@ def build_curator_dashboard(
             # Curation clock, live paper portfolios only (handoff_date is set for CBS/FT, not for the
             # finished CBT backtest, where a "next curation" would be meaningless).
             _clock = ""
-            if handoff_date and rebalance_dates:
-                _cad_days = {"weekly": 7, "biweekly": 14, "monthly": 30,
-                             "quarterly": 91}.get(str(_cadence), 14)
-                _last_cur = pd.Timestamp(str(rebalance_dates[-1])[:10])
-                _next_cur = _last_cur + pd.Timedelta(days=_cad_days)
+            if handoff_date:
                 _dn = (_next_cur - pd.Timestamp.today().normalize()).days
                 _when = (f"{_dn} day{'s' if _dn != 1 else ''} from this refresh" if _dn > 0
                          else ("today" if _dn == 0 else f"overdue by {-_dn} day{'s' if _dn != -1 else ''}"))
-                _clock = (f' <b>Most recent curation {_last_cur.date()}; the next is due '
+                _clock = (f' <b>Most recent curation {_live["as_of_date"]}; the next is due '
                           f'{_next_cur.date()} ({_when})</b>, on the profile&#39;s {_cadence} cadence. '
-                          f'Between curations the watchlist is fixed and only the weights move.')
+                          f'Between curations both the watchlist and these weights are fixed.')
             _latest_rec_html = (
+                '<div class="liverec">'       # the banner's expiry script hides this whole block
                 '<h2 style="margin:1.6em 0 0.2em;">15. Latest recommended portfolio %</h2>'
                 f'<p style="color:#555;max-width:820px;margin:0 0 .4em;">The optimizer&#39;s target weights at the '
-                f'final rebalance ({str(_lr["date"].iloc[0])[:10]}) &mdash; the allocation the curator strategy '
+                f'latest rebalance ({str(_lr["date"].iloc[0])[:10]}) &mdash; the allocation the curator strategy '
                 f'would hold now. Bars at zero are the {len(_unfunded)} watchlisted ticker(s) the optimizer '
                 f'left unfunded: the curator judged them worth watching, the math did not fund them this '
                 f'rebalance. Each ticker&#39;s wave is labelled beneath it and sets the bar colour. '
@@ -5474,7 +5511,7 @@ def build_curator_dashboard(
                    '<p style="color:#555;max-width:820px;margin:0 0 .4em;">Enter what '
                    'you have to invest and the table gives the dollars and share count each funded ticker '
                    'implies at these weights. Recommendation only &mdash; nothing here places a trade.</p>'
-                   if _calc else '') + _calc)
+                   if _calc else '') + _calc + '</div>')
     except Exception:  # noqa: BLE001
         pass
     # Intro news description: CBS (handoff_date set) is a backtest-news -> live-news SPLICE; CBT is plain
@@ -5532,6 +5569,7 @@ def build_curator_dashboard(
         + _nav(Path(out_path).name) +
         f'<h1>{heading} ({acronym})</h1>'
         f'<p style="color:#666;margin:-.4em 0 .7em;font-size:14px;">{start.date()} to {end.date()}</p>'
+        + _rec_banner +
         f'<p style="color:#555;max-width:780px;">The watchlist-curator agent was called '
         f'{_html.escape(_cadence)} over the {start.date()} to {end.date()} window. '
         f'At each rebalance it read a date-clean news pool for the preceding '
@@ -5579,6 +5617,98 @@ def build_curator_dashboard(
     }
 
 
+def save_live_recommendation(runs_dir: str, date: str, tickers: list[str], fm: dict[str, Any]) -> dict[str, Any]:
+    """Optimize `tickers` on closes BEFORE curation `date`, and save <runs_dir>/<date>-recommendation.json.
+
+    A Sunday curation is priced through Friday's close, so the weights are ready before Monday's open. The
+    replay cannot supply them in time: it prices a Sunday curation at Monday's close. The file is written
+    once and shown unchanged until the next curation, so the target does not move after the user trades.
+    A failure is saved as an `error` with no weights: displays then show no target, never an older one."""
+    out: dict[str, Any] = {"as_of_date": date, "weights": {}}
+    try:
+        end = pd.Timestamp(date)
+        days = int(fm["optimizer_lookback_days"])
+        # `end` is exclusive in yfinance, so a weekday curation never sees that day's partial bar.
+        raw = _yf_download(tickers, require=tickers, start=end - pd.Timedelta(days=days + 10), end=end,
+                           auto_adjust=True, progress=False, group_by="column")
+        missing = list(tickers) if raw.empty else _yf_missing(raw, tickers)
+        if missing:
+            raise RuntimeError(f"no prices for {missing}")
+        closes = raw["Close"].dropna(how="all").ffill()
+        last = closes.index[-1]
+        # Same window and short-history rule as the replay in curator_backtest.
+        window = closes.loc[last - pd.Timedelta(days=days):, tickers].dropna(how="any", axis=1)
+        if len(window) < 10 or window.empty:
+            raise RuntimeError(f"only {len(window)} sessions of prices")
+        opt = _optimize_or_equal_weight(
+            compute_returns(window), list(window.columns), "mean_variance", float(fm["concentration_cap"]),
+            float(fm["risk_aversion"]), float(fm["risk_free_rate"]))
+        if not opt.get("success"):
+            raise RuntimeError("optimizer did not converge")
+        out.update({"priced_through": str(last.date()),
+                    "weights": {t: float(opt["weights"].get(t, 0.0)) for t in tickers},
+                    **{k: float(opt[k]) for k in ("sharpe_ratio", "expected_annual_return", "annual_volatility")}})
+    except Exception as e:  # noqa: BLE001 - recorded, displayed, and retried by the next --if-due firing
+        out["error"] = str(e)
+    (Path(runs_dir) / f"{date}-recommendation.json").write_text(json.dumps(out, indent=2))
+    return out
+
+
+def load_live_recommendation(runs_dir: str, backtest_dir: str, date: str | None = None) -> dict[str, Any]:
+    """The recommendation belonging to curation `date` (default: the latest), or one with empty weights.
+
+    Falls back to the replay's first rebalance on/after that curation (all that exists for curations older
+    than the saved files). It never falls back to an EARLIER rebalance: that is last cycle's target."""
+    if date is None:
+        done = sorted(p.stem.replace("-curation", "") for p in Path(runs_dir).glob("*-curation.json"))
+        if not done:
+            return {"as_of_date": None, "weights": {}, "error": "no curation yet"}
+        date = done[-1]
+    saved = Path(runs_dir) / f"{date}-recommendation.json"
+    rec = json.loads(saved.read_text()) if saved.exists() else {"as_of_date": date, "weights": {}}
+    replay = Path(backtest_dir) / "recommendations.csv"
+    if not rec["weights"] and replay.exists():
+        rows = pd.read_csv(replay)
+        rows = rows[rows["date"] >= date]
+        rows = rows[rows["date"] == rows["date"].min()]
+        if not rows.empty:
+            r0 = rows.iloc[0]
+            rec = {"as_of_date": date, "priced_through": str(r0["date"]),
+                   "weights": {str(r.ticker): float(r.weight) for r in rows.itertuples()},
+                   "sharpe_ratio": float(r0["sharpe_ratio"]),
+                   "expected_annual_return": float(r0["expected_return"]),
+                   "annual_volatility": float(r0["annual_volatility"])}
+    return rec
+
+
+def _live_rec_banner(rec: dict[str, Any], next_due: str) -> str:
+    """Top-of-page box: the current target weights, what they were priced on, and when they expire.
+
+    The page is static, so it cannot know a curation was missed or that a newer copy was never pushed. The
+    script therefore checks the READER's clock: from `next_due` on it hides every element of class
+    `liverec` (this table and sections 15-17) and says why."""
+    box = "max-width:820px;margin:.6em 0 1em;padding:12px 14px;border-radius:8px;"
+    red = box + "border:2px solid #b91c1c;background:#fef2f2;color:#7f1d1d;"
+    if not rec["weights"]:
+        return (f'<div style="{red}"><b>No current recommendation. Do not trade from this page.</b><br>'
+                f'The {rec["as_of_date"]} curation has no optimizer weights yet '
+                f'({_html.escape(rec.get("error", "not priced"))}). Last cycle&#39;s weights are not shown.</div>')
+    rows = "".join(f'<tr><td style="padding:3px 18px 3px 0;"><b>{t}</b></td><td>{w:.1%}</td></tr>'
+                   for t, w in sorted(rec["weights"].items(), key=lambda kv: -kv[1]) if w > 0.001)
+    return (
+        f'<div class="liverec" style="{box}border:2px solid #15803d;background:#f0fdf4;">'
+        f'<b>Current recommendation</b><br>Curated {rec["as_of_date"]}, priced through the '
+        f'{rec["priced_through"]} close. These weights stay fixed until the {next_due} curation.'
+        f'<table style="border-collapse:collapse;font-size:14px;">{rows}</table></div>'
+        f'<div id="recstale" style="display:none;{red}"><b>Recommendation expired. Do not trade from this '
+        f'page.</b><br>A new curation was due {next_due} and this copy of the page predates it, so the old '
+        f'weights are hidden. Reload after the curation has run and the page has been published.</div>'
+        # Runs on load, so sections 15-17 further down the page exist by then.
+        f'<script>window.addEventListener("load",function(){{if(new Date()>=new Date("{next_due}T00:00:00"))'
+        '{document.querySelectorAll(".liverec").forEach(function(e){e.style.display="none";});'
+        'document.getElementById("recstale").style.display="block";}});</script>')
+
+
 def write_review_report(date, decision, apply_res, rec, n_articles, lookback, model,
                         label="review-portfolio", title="Portfolio review",
                         watchlist=None, max_size=None, pool=None):
@@ -5620,21 +5750,18 @@ def write_review_report(date, decision, apply_res, rec, n_articles, lookback, mo
     L += ["", "## Recommended allocation (mean-variance optimizer)"]
     weights = (rec or {}).get("weights") or {}
     if weights:
-        # An on-demand rebalance can land on a day the optimizer cannot price yet -- a weekend, a holiday,
-        # or before that session's close. The caller then hands back the most recent block it has, which is
-        # the right thing to show (it IS the standing recommendation) but must not masquerade as this
-        # cycle's output: these weights predate the decision above. Say so, with the date they came from.
-        _rd = str((rec or {}).get("as_of") or "")[:10]
-        if _rd and _rd != str(date)[:10]:
-            L.append(f"> Computed **{_rd}**, not {str(date)[:10]}: no trading session had priced this "
-                     f"rebalance yet, so these are the standing weights carried forward. They refresh "
-                     f"automatically on the next weekday snapshot.\n")
+        if rec.get("priced_through"):
+            L.append(f"Computed for this curation from prices through the **{rec['priced_through']}** close. "
+                     f"Fixed until the next curation.\n")
         L += ["| ticker | weight |", "|---|---|"]
         for t, w in sorted(weights.items(), key=lambda kv: -kv[1]):
             if w > 0.001:
                 L.append(f"| {t} | {w * 100:.1f}% |")
         L.append(f"\nSharpe {rec.get('sharpe_ratio'):.2f} · E[r] {rec.get('expected_annual_return', 0) * 100:.1f}% · "
                  f"vol {rec.get('annual_volatility', 0) * 100:.1f}%")
+    else:
+        L.append(f"**No current recommendation, do not trade on this report.** The optimizer could not price "
+                 f"this curation ({(rec or {}).get('error', 'no weights')}).")
     L += ["", "## Acting on this",
           "This is a recommendation, not a trade. Execute in your brokerage, then edit `holdings.csv` "
           "so the next daily snapshot reflects the new positions."]

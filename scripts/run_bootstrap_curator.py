@@ -86,7 +86,7 @@ def main(argv=None) -> int:
     RUN = ROOT / a.run_dir
     RUN.mkdir(parents=True, exist_ok=True)
     if force and not dry:
-        for f in list(RUN.glob("*-pool.json")) + list(RUN.glob("*-curation.json")):
+        for f in [f for kind in ("pool", "curation", "recommendation") for f in RUN.glob(f"*-{kind}.json")]:
             f.unlink()
 
     fm = portfolio.load_financial_model()
@@ -207,6 +207,10 @@ def main(argv=None) -> int:
     # Only the missing dates cost an LLM call, so this is safe to run on a schedule.
     done = {f.stem.replace("-curation", "") for f in RUN.glob("*-curation.json")}
     missing = [dd for dd in dates if dd not in done]
+    # Does the newest curation still need its recommendation? True for a new date, and for one whose
+    # pricing failed last time -- so the Monday 08:00 catch-up firing retries it without a curator call.
+    need_rec = dates[-1] in missing or not portfolio.load_live_recommendation(
+        str(RUN), str(RUN / "_backtest"), dates[-1])["weights"]
 
     print(f"{a.acronym} plan: {len(bt_pools)} backtest-tail (biweekly GKG) + {len(fw_pools)} forward "
           f"(WebSearch) = {len(dates)} rebalances, {len(missing)} needing curation", file=sys.stderr)
@@ -219,7 +223,7 @@ def main(argv=None) -> int:
     if dry:
         print("(dry run -- no curator calls, no files written)", file=sys.stderr)
         return 0
-    if if_due and not missing:
+    if if_due and not missing and not need_rec:
         print(json.dumps({"as_of": end.isoformat(), "skipped": f"not due (all {len(dates)} dates curated, "
                           f"last {dates[-1]})"}))
         return 0
@@ -235,6 +239,8 @@ def main(argv=None) -> int:
          "max_watchlist_size": ms, "start_date": dates[0], "end_date": end.isoformat(),
          "initial_weights": initial_weights, "naive_benchmark": naive_benchmark,
          "manual_dates": _manual,              # off-grid rebalances, re-merged on every later run
+         # the grid's next date: when the dashboard's recommendation expires
+         "next_curation": (max(date.fromisoformat(x) for x in _grid) + timedelta(days=14)).isoformat(),
          "seed_src": SEED_SRC,                 # remember the CBT run so the daily refresh can build the KPI table
          **({"plot1_scale": _prev_scale} if _prev_scale is not None else {})}, indent=2))
     hist = RUN / "_wf_history.csv"
@@ -281,10 +287,19 @@ def main(argv=None) -> int:
         _applied = portfolio.apply_curator_decisions(
               cur, holdings_path=str(hold), history_path=str(hist),
               profile_path="investor_profile.md", listing_check=False, as_of_date=dd, max_watchlist_size=ms)
-        if tag == "curated":
+        if tag == "curated" or (need_rec and dd == dates[-1]):
             _fresh.append((dd, cur, _applied, len(arts)))
         print(f"  {dd} [{src}] {tag}: adds={[x['ticker'] for x in cur.get('adds', [])]} "
               f"removes={[x['ticker'] for x in cur.get('removes', [])]}", file=sys.stderr)
+
+    # Price the newest curation now, from the last close before it, so the target is ready before the open.
+    if need_rec:
+        _wl = portfolio.reconstruct_watchlist_at(
+            (pd.Timestamp(dates[-1]) + pd.Timedelta(days=1)).strftime("%Y-%m-%d"), starter, str(hist))
+        _lrec = portfolio.save_live_recommendation(
+            str(RUN), dates[-1], sorted({*_wl, *anchors}), fm)
+        print(f"  recommendation {dates[-1]}: " + (_lrec.get("error") or f"priced through "
+              f"{_lrec['priced_through']}"), file=sys.stderr)
 
     # replay through the optimizer at the canonical config (all from investor_profile.md), then render
     res = portfolio.curator_backtest(
@@ -305,7 +320,7 @@ def main(argv=None) -> int:
     # because reporting belongs to the recommendation of record (FT), not to curation in general: CBS is
     # a comparison portfolio and stays out of data/reports/. Same writer and format as the live
     # `cli review` path, so every report reads the same wherever it fired from. The recommended weights
-    # come from the replay's own last rebalance block.
+    # are the ones saved with that curation.
     _want = _fresh
     if a.report and a.report_backfill:      # every curated date, using each one's own decision + weights
         _want = []
@@ -318,31 +333,9 @@ def main(argv=None) -> int:
                                "applied_removes": [x.get("ticker") for x in _c0.get("removes") or []]},
                               len(_arts0)))
     if _want and a.report:
-        try:
-            _rc = pd.read_csv(RUN / "_backtest" / "recommendations.csv")
-        except Exception:  # noqa: BLE001
-            _rc = None
-
-        def _rec_at(_when):
-            """The optimizer block for the rebalance this decision produced: the first recommendation
-            dated on/after the decision (execution can lag it by t_update_days), else the latest."""
-            if _rc is None or _rc.empty:
-                return {}
-            _sel = _rc[_rc["date"] >= _when]
-            _blk = _sel[_sel["date"] == _sel["date"].min()] if not _sel.empty else \
-                _rc[_rc["date"] == _rc["date"].max()]
-            # `as_of` = the date these weights were actually computed for. When it predates the decision
-            # (an on-demand rebalance on a day no session has priced yet), the report labels them as
-            # carried forward rather than printing stale weights as if they were this cycle's.
-            return {"weights": {str(r.ticker): float(r.weight) for r in _blk.itertuples()},
-                    "as_of": str(_blk["date"].iloc[0])[:10],
-                    "sharpe_ratio": float(_blk["sharpe_ratio"].iloc[0]),
-                    "expected_annual_return": float(_blk["expected_return"].iloc[0]),
-                    "annual_volatility": float(_blk["annual_volatility"].iloc[0])}
-
         _pool_by_date = {_d0: _arts0 for _d0, _arts0, _s0 in pools}
         for _dd, _cur, _app, _nart in _want:
-            _rec = _rec_at(_dd)
+            _rec = portfolio.load_live_recommendation(str(RUN), str(RUN / "_backtest"), _dd)
             # watchlist AFTER this call, replayed from the history file (same source the dashboard uses)
             try:
                 _wl_after = portfolio.reconstruct_watchlist_at(
