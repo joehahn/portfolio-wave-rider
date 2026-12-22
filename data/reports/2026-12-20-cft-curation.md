@@ -20,16 +20,18 @@ _Curator: claude-sonnet-5 · news window: 14d (470 articles read) · recommendat
 - **verdict**: A loud two weeks of news but almost all of it reinforced theses already represented by current holdings (RKLB, OKLO, KTOS, LMT, AVAV, IONQ, GOOGL all got fresh positive catalysts) rather than surfacing a new name with a strictly stronger, uncaptured catalyst. The watchlist is full and every incumbent justified its slot this cycle, so no swap clears the bar -- holding steady and revisiting AHR (demographics) and the fading tanker thesis (FRO) as the most likely sources of future churn.
 
 ## Recommended allocation (mean-variance optimizer)
-> Computed **2026-12-07**, not 2026-12-20: no trading session had priced this rebalance yet, so these are the standing weights carried forward. They refresh automatically on the next weekday snapshot.
+Corrected 2026-12-22: this section first showed last cycle's weights. Computed for this curation from prices through the **2026-12-21** close. Fixed until the next curation.
 
 | ticker | weight |
 |---|---|
+| AVAV | 25.0% |
+| IONQ | 25.0% |
 | AXON | 25.0% |
-| HWM | 25.0% |
-| LMT | 25.0% |
-| FRO | 25.0% |
+| VST | 15.7% |
+| BWXT | 5.4% |
+| KTOS | 3.8% |
 
-Sharpe 5.87 · E[r] 153.6% · vol 25.5%
+Sharpe 7.93 · E[r] 481.7% · vol 60.2%
 
 ## Acting on this
 This is a recommendation, not a trade. Execute in your brokerage, then edit `holdings.csv` so the next daily snapshot reflects the new positions.
